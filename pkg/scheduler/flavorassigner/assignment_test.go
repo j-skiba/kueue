@@ -27,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/features"
 )
 
@@ -163,5 +164,35 @@ func TestResolvePodSetFailures(t *testing.T) {
 				t.Errorf("unexpected assignment (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestRecordPreemptionSearchTopologyFailure(t *testing.T) {
+	failure := &schdcache.FailureInfo{PodSetName: "workers", Reason: "workers do not fit"}
+	podSets := []PodSetAssignment{
+		{Name: "leader", Status: *NewStatus("insufficient unused quota for cpu")},
+		{Name: "workers", Status: *NewStatus("insufficient unused quota for cpu")},
+	}
+	assignment := Assignment{
+		representativeMode: new(Preempt),
+		PodSets:            slices.Clone(podSets),
+	}
+	want := Assignment{
+		representativeMode:        new(Preempt),
+		preemptionReason:          kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed,
+		preemptionTopologyFailure: failure,
+		PodSets:                   podSets,
+	}
+
+	if got := assignment.PreemptionTopologyFailure(); got != nil {
+		t.Fatalf("unexpected PreemptionTopologyFailure before recording: %+v", got)
+	}
+	assignment.RecordPreemptionSearchTopologyFailure(failure)
+
+	if diff := cmp.Diff(want, assignment, cmp.AllowUnexported(Assignment{}, Status{}, FlavorAssignment{})); diff != "" {
+		t.Errorf("unexpected assignment (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(failure, assignment.PreemptionTopologyFailure()); diff != "" {
+		t.Errorf("unexpected PreemptionTopologyFailure (-want +got):\n%s", diff)
 	}
 }

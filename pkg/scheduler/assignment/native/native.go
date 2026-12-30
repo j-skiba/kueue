@@ -72,10 +72,17 @@ func (p *nativePlanner) Plan(ctx context.Context, asgn *flavorassigner.Assignmen
 
 	if arm == flavorassigner.Preempt {
 		strategies := p.preemptor.GetPreemptionStrategyIterator(ctx, *p.wl, p.snapshot, *asgn, preemption.WithNodeFeasibilityEvaluator(p.nodeFeasibilityEvaluator))
-		faPreemptionTargets := p.preemptor.GetTargetsWithStrategy(ctx, strategies)
+		faPreemptionTargets, tasFailure := p.preemptor.GetTargetsWithStrategy(ctx, strategies)
 		if len(faPreemptionTargets) > 0 {
 			p.updateAssignmentForTAS(ctx, cq, asgn, faPreemptionTargets)
 			return assignment.Plan{Assignment: asgn, PreemptionTargets: faPreemptionTargets}
+		}
+		// Record the failure only if the quota was short before the search: only
+		// then does it show that the candidates free enough quota. If the quota fit
+		// before, AssignTopology recorded the reason, and that reason must stay
+		// subject to the quota recheck of BlockedPreemptionReason.
+		if tasFailure != nil && preTASMode == flavorassigner.Preempt {
+			asgn.RecordPreemptionSearchTopologyFailure(tasFailure)
 		}
 	}
 
@@ -114,7 +121,7 @@ func (p *nativePlanner) deferForResidualTASPods(ctx context.Context, asgn *flavo
 		// Victims can release quota at different times. Probe with the normal
 		// policy selector, but only wait if no additional eviction is needed.
 		strategies := p.preemptor.GetPreemptionStrategyIterator(ctx, *p.wl, p.snapshot, *asgn, preemption.WithNodeFeasibilityEvaluator(p.nodeFeasibilityEvaluator))
-		targets := p.preemptor.GetTargetsWithStrategy(ctx, strategies)
+		targets, _ := p.preemptor.GetTargetsWithStrategy(ctx, strategies)
 		if len(targets) == 0 {
 			return false
 		}

@@ -97,7 +97,8 @@ func newFsFallbackEnv(ctx context.Context, tb testing.TB, now time.Time, fixture
 // search runs the preemption search and returns the targets it found.
 func (e *fsFallbackEnv) search(ctx context.Context) []*Target {
 	strategies := e.preemptor.GetPreemptionStrategyIterator(ctx, *e.preemptorWl, e.snapshot, e.assignment, WithNodeFeasibilityEvaluator(e.snapshot.NativeNodeEvaluator))
-	return e.preemptor.GetTargetsWithStrategy(ctx, strategies)
+	targets, _ := e.preemptor.GetTargetsWithStrategy(ctx, strategies)
+	return targets
 }
 
 // BenchmarkFairPreemptionWithinClusterQueueFallback measures the fallback's cost on a search whose fair sharing targets are rejected.

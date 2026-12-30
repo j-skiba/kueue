@@ -177,7 +177,7 @@ func TestAdmissionFairSharingClassicalPreemptionVictimStability(t *testing.T) {
 					distribution := make(map[string]int)
 					for range runs {
 						strategies := preemptor.GetPreemptionStrategyIterator(ctx, *wlInfo, snapshot, assignment)
-						targets := preemptor.GetTargetsWithStrategy(ctx, strategies)
+						targets, _ := preemptor.GetTargetsWithStrategy(ctx, strategies)
 						got := utilslices.Map(targets, func(t **Target) string {
 							return string(workload.Key((*t).WorkloadInfo.Obj))
 						})

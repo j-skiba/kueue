@@ -9574,6 +9574,165 @@ func TestScheduleForTASPreemption(t *testing.T) {
 			},
 			eventCmpOpts: cmp.Options{eventIgnoreMessage},
 		},
+		"reports TopologyPlacementFailed when preemption frees enough quota but topology stays fragmented": {
+			// defaultTwoNodes has x1 and y1 (5 CPU each, matching the 10 CPU quota).
+			// 6 CPUs are used (1+4 on x1, 1 on y1). Preempting victim leaves 8 CPUs free
+			// (>= 5), but the blockers leave 4 CPUs per node so foo's 5-CPU Pod cannot fit.
+			nodes:           defaultTwoNodes,
+			topologies:      []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
+			clusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue("tas-main").
+					Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").
+						Resource(corev1.ResourceCPU, "10").Obj()).
+					Obj(),
+			},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("blocker-x", "default").Queue("tas-main").Priority(10).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).Request(corev1.ResourceCPU, "1").UnconstrainedTopologyRequest().Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-main").PodSets(
+						utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "1").
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).Obj()).Obj()).Obj(), now).
+					AdmittedAt(true, now).Obj(),
+				*utiltestingapi.MakeWorkload("blocker-y", "default").Queue("tas-main").Priority(10).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).Request(corev1.ResourceCPU, "1").UnconstrainedTopologyRequest().Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-main").PodSets(
+						utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "1").
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"y1"}, 1).Obj()).Obj()).Obj()).Obj(), now).
+					AdmittedAt(true, now).Obj(),
+				*utiltestingapi.MakeWorkload("victim", "default").Queue("tas-main").Priority(1).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).Request(corev1.ResourceCPU, "4").UnconstrainedTopologyRequest().Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-main").PodSets(
+						utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "4").
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).Obj()).Obj()).Obj(), now).
+					AdmittedAt(true, now).Obj(),
+				*utiltestingapi.MakeWorkload("foo", "default").Queue("tas-main").Priority(5).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).Request(corev1.ResourceCPU, "5").UnconstrainedTopologyRequest().Obj()).Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("blocker-x", "default").Queue("tas-main").Priority(10).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).Request(corev1.ResourceCPU, "1").UnconstrainedTopologyRequest().Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-main").PodSets(
+						utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "1").
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).Obj()).Obj()).Obj(), now).
+					AdmittedAt(true, now).Obj(),
+				*utiltestingapi.MakeWorkload("blocker-y", "default").Queue("tas-main").Priority(10).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).Request(corev1.ResourceCPU, "1").UnconstrainedTopologyRequest().Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-main").PodSets(
+						utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "1").
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"y1"}, 1).Obj()).Obj()).Obj()).Obj(), now).
+					AdmittedAt(true, now).Obj(),
+				*utiltestingapi.MakeWorkload("foo", "default").Queue("tas-main").Priority(5).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).Request(corev1.ResourceCPU, "5").UnconstrainedTopologyRequest().Obj()).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed,
+						Message:            `couldn't assign flavors to pod set one: insufficient unused quota for cpu in flavor tas-default, 1 more needed; preemption would free enough quota, but topology placement failed for pod set one: topology "tas-single-level" doesn't allow to fit any of 1 pod(s). Total nodes: 2; excluded: resource "cpu": 2`,
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadAdmitted,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadAdmittedReasonNoReservation,
+						Message:            "The workload has no reservation",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					ResourceRequests(kueue.PodSetRequest{Name: "one", Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("5")}}).
+					Obj(),
+				*utiltestingapi.MakeWorkload("victim", "default").Queue("tas-main").Priority(1).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).Request(corev1.ResourceCPU, "4").UnconstrainedTopologyRequest().Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-main").PodSets(
+						utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "4").
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).Obj()).Obj()).Obj(), now).
+					AdmittedAt(true, now).Obj(),
+			},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{"tas-main": {"default/foo"}},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "foo", kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed, corev1.EventTypeWarning).
+					Message(`couldn't assign flavors to pod set one: insufficient unused quota for cpu in flavor tas-default, 1 more needed; preemption would free enough quota, but topology placement failed for pod set one: topology "tas-single-level" doesn't allow to fit any of 1 pod(s). Total nodes: 2; excluded: resource "cpu": 2`).
+					Obj(),
+			},
+		},
+		"keeps WaitingForQuota when preemption cannot free enough quota on TAS flavor": {
+			// All 5 CPUs are used. Preempting victim frees 1 of the 5 CPUs that foo is
+			// short of, so the quota never fits, and the full node is not the reason.
+			nodes:           defaultSingleNode,
+			topologies:      []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
+			clusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue("tas-main").
+					Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").
+						Resource(corev1.ResourceCPU, "5").Obj()).
+					Obj(),
+			},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("blocker", "default").Queue("tas-main").Priority(10).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).Request(corev1.ResourceCPU, "4").UnconstrainedTopologyRequest().Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-main").PodSets(
+						utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "4").
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).Obj()).Obj()).Obj(), now).
+					AdmittedAt(true, now).Obj(),
+				*utiltestingapi.MakeWorkload("victim", "default").Queue("tas-main").Priority(1).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).Request(corev1.ResourceCPU, "1").UnconstrainedTopologyRequest().Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-main").PodSets(
+						utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "1").
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).Obj()).Obj()).Obj(), now).
+					AdmittedAt(true, now).Obj(),
+				*utiltestingapi.MakeWorkload("foo", "default").Queue("tas-main").Priority(5).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).Request(corev1.ResourceCPU, "5").UnconstrainedTopologyRequest().Obj()).Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("blocker", "default").Queue("tas-main").Priority(10).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).Request(corev1.ResourceCPU, "4").UnconstrainedTopologyRequest().Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-main").PodSets(
+						utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "4").
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).Obj()).Obj()).Obj(), now).
+					AdmittedAt(true, now).Obj(),
+				*utiltestingapi.MakeWorkload("foo", "default").Queue("tas-main").Priority(5).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).Request(corev1.ResourceCPU, "5").UnconstrainedTopologyRequest().Obj()).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+						Message:            "couldn't assign flavors to pod set one: insufficient unused quota for cpu in flavor tas-default, 5 more needed",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadAdmitted,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadAdmittedReasonNoReservation,
+						Message:            "The workload has no reservation",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					ResourceRequests(kueue.PodSetRequest{Name: "one", Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("5")}}).
+					Obj(),
+				*utiltestingapi.MakeWorkload("victim", "default").Queue("tas-main").Priority(1).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).Request(corev1.ResourceCPU, "1").UnconstrainedTopologyRequest().Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-main").PodSets(
+						utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "1").
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).Obj()).Obj()).Obj(), now).
+					AdmittedAt(true, now).Obj(),
+			},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{"tas-main": {"default/foo"}},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "foo", kueue.WorkloadQuotaReservedReasonWaitingForQuota, corev1.EventTypeWarning).
+					Message("couldn't assign flavors to pod set one: insufficient unused quota for cpu in flavor tas-default, 5 more needed").
+					Obj(),
+			},
+		},
 	}
 	runTASScheduleTestCases(t, tasScheduleTestConfig{
 		queues: queues,
@@ -15585,6 +15744,61 @@ func TestSecondPassSkipsAssumeWhenWorkloadChangedInCache(t *testing.T) {
 			}
 			if diff := cmp.Diff(wantEvents, recorder.RecordedEvents, cmpopts.IgnoreFields(utiltesting.EventRecord{}, "Message")); diff != "" {
 				t.Errorf("unexpected events (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestRecordAssignmentTopologyFailure(t *testing.T) {
+	leaderFailure := &schdcache.FailureInfo{PodSetName: "leader", Reason: "leader does not fit"}
+	twoPodSets := []flavorassigner.PodSetAssignment{
+		{Name: "leader", Status: *flavorassigner.NewStatus("insufficient unused quota for cpu")},
+		{Name: "worker", Status: *flavorassigner.NewStatus("insufficient unused quota for cpu")},
+	}
+	cases := map[string]struct {
+		podSets  []flavorassigner.PodSetAssignment
+		failure  *schdcache.FailureInfo
+		refilled bool
+		wantMsg  string
+	}{
+		"leaves message unchanged without a topology failure": {
+			podSets: twoPodSets,
+			wantMsg: "couldn't assign flavors to pod set leader: insufficient unused quota for cpu; couldn't assign flavors to pod set worker: insufficient unused quota for cpu",
+		},
+		"appends first PodSet failure after all PodSets": {
+			podSets: twoPodSets,
+			failure: leaderFailure,
+			wantMsg: "couldn't assign flavors to pod set leader: insufficient unused quota for cpu; couldn't assign flavors to pod set worker: insufficient unused quota for cpu; preemption would free enough quota, but topology placement failed for pod set leader: leader does not fit",
+		},
+		"omits separator when assignment message is empty": {
+			failure: leaderFailure,
+			wantMsg: "preemption would free enough quota, but topology placement failed for pod set leader: leader does not fit",
+		},
+		"refilled entry omits topology failure clause": {
+			podSets:  twoPodSets,
+			failure:  leaderFailure,
+			refilled: true,
+			wantMsg:  "Workload was evaluated mid-cycle and is deferred to the next scheduling cycle: couldn't assign flavors to pod set leader: insufficient unused quota for cpu; couldn't assign flavors to pod set worker: insufficient unused quota for cpu",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			asgn := flavorassigner.Assignment{PodSets: tc.podSets}
+			if tc.failure != nil {
+				asgn.RecordPreemptionSearchTopologyFailure(tc.failure)
+			}
+			e := entry{refilled: tc.refilled}
+			e.recordAssignment(assignmentResult{assignment: asgn})
+			if tc.refilled {
+				if !deferRefilledEntry(logr.Discard(), &e, flavorassigner.Preempt) {
+					t.Fatal("expected refilled entry to be deferred")
+				}
+				if e.quotaReservedReason != kueue.WorkloadQuotaReservedReasonWaitingForQuota {
+					t.Errorf("got quotaReservedReason %q, want %q", e.quotaReservedReason, kueue.WorkloadQuotaReservedReasonWaitingForQuota)
+				}
+			}
+			if diff := cmp.Diff(tc.wantMsg, e.inadmissibleMsg); diff != "" {
+				t.Errorf("unexpected inadmissibleMsg (-want,+got):\n%s", diff)
 			}
 		})
 	}

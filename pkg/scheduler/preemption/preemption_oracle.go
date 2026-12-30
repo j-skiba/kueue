@@ -64,7 +64,7 @@ func (p *PreemptionOracle) SimulatePreemption(
 		requestedQuota:        requestedQuota,
 		configurableEvaluator: p.preemptor.newConfigurableEvaluator(ctx, log, preemptorCQ, &wl),
 	}
-	candidates := p.preemptor.getTargets(ctx, p.preemptor.getPreemptionStrategyIterator(ctx, pCtx))
+	candidates, _ := p.preemptor.getTargets(ctx, p.preemptor.getPreemptionStrategyIterator(ctx, pCtx))
 
 	if len(candidates) == 0 {
 		borrow, _ := classical.FindHeightOfLowestSubtreeThatFits(cq, fr, quantity)

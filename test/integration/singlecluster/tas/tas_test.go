@@ -204,6 +204,7 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 			quota, requestedCPU string
 			preemption          kueue.PreemptionPolicy
 			observability       bool
+			lq                  *kueue.LocalQueue
 			holder, pending     *kueue.Workload
 		)
 
@@ -233,7 +234,7 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 			cq := cqBuilder.Obj()
 			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cq)
 			ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true) })
-			lq := utiltestingapi.MakeLocalQueue("wait-reason", ns.Name).ClusterQueue(cq.Name).Obj()
+			lq = utiltestingapi.MakeLocalQueue("wait-reason", ns.Name).ClusterQueue(cq.Name).Obj()
 			behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lq)
 
 			nodes := []corev1.Node{}
@@ -341,6 +342,42 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 				behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, holder)
+			})
+		})
+
+		ginkgo.When("preemption frees enough quota but topology placement still fails", func() {
+			ginkgo.BeforeEach(func() {
+				quota = "8"
+				preemption = kueue.PreemptionPolicyLowerPriority
+			})
+
+			ginkgo.It("reports a placement failure without evicting any workload", func() {
+				// 2 nodes of 4 CPU match quota 8; preempting holder (2+2) leaves node-a
+				// with 2 CPU (< 3) and node-b with 4 CPU, so pending (3+3) cannot fit.
+				ginkgo.By("admitting a higher-priority blocker on node-a")
+				blocker := utiltestingapi.MakeWorkload("blocker", ns.Name).Queue(kueue.LocalQueueName(lq.Name)).Priority(10).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						NodeSelector(map[string]string{corev1.LabelHostname: "node-a"}).
+						Request(corev1.ResourceCPU, "2").Obj()).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, blocker)
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, blocker)
+
+				ginkgo.By("creating the pending workload")
+				behavioral.MustCreate(ctx, k8sClient, pending)
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pending), pending)).To(gomega.Succeed())
+					condition := apimeta.FindStatusCondition(pending.Status.Conditions, kueue.WorkloadQuotaReserved)
+					g.Expect(condition).NotTo(gomega.BeNil())
+					g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
+					g.Expect(condition.Reason).To(gomega.Equal(kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed))
+					g.Expect(condition.Message).To(gomega.ContainSubstring("insufficient unused quota for cpu in flavor wait-reason, 4 more needed"))
+					g.Expect(condition.Message).To(gomega.ContainSubstring(`preemption would free enough quota, but topology placement failed for pod set worker: topology "wait-reason"`))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+				ginkgo.By("verifying that neither holder nor blocker is evicted")
+				behavioral.ExpectWorkloadsNotEvictedConsistently(ctx, k8sClient, holder, blocker)
 			})
 		})
 

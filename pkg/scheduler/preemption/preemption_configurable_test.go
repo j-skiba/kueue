@@ -1163,7 +1163,7 @@ func TestConfigurablePreemptions(t *testing.T) {
 				assignment = defaultAssignment
 			}
 			strategies := preemptor.GetPreemptionStrategyIterator(ctx, *wlInfo, snapshotWorkingCopy, assignment, WithNodeFeasibilityEvaluator(snapshotWorkingCopy.NativeNodeEvaluator))
-			targets := preemptor.GetTargetsWithStrategy(ctx, strategies)
+			targets, _ := preemptor.GetTargetsWithStrategy(ctx, strategies)
 			// The targets are compared as a sorted list, rather than as a set, so that
 			// duplicated targets are reported as well.
 			gotTargets := slices.Sorted(slices.Values(utilslices.Map(targets, func(t **Target) workload.Reference {

@@ -208,7 +208,8 @@ func TestGetTargetsWithStrategyPreemptionLimitsRetryAt(t *testing.T) {
 						}
 					}
 				}
-				for _, target := range preemptor.GetTargetsWithStrategy(ctx, strategies) {
+				targets, _ := preemptor.GetTargetsWithStrategy(ctx, strategies)
+				for _, target := range targets {
 					gotTargets = append(gotTargets, string(workload.Key(target.WorkloadInfo.Obj)))
 				}
 			}

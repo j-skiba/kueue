@@ -336,7 +336,9 @@ func (p *Preemptor) getPreemptionStrategyIterator(ctx context.Context, preemptio
 }
 
 // GetTargetsWithStrategy returns the workloads to evict using the provided preemption strategies.
-func (p *Preemptor) GetTargetsWithStrategy(ctx context.Context, strategies iter.Seq[PreemptionStrategy]) []*Target {
+// If it finds none because the topology assignment still fails once all the candidates
+// of a strategy free enough quota, it also returns that failure.
+func (p *Preemptor) GetTargetsWithStrategy(ctx context.Context, strategies iter.Seq[PreemptionStrategy]) (targets []*Target, tasFailure *schdcache.FailureInfo) {
 	return p.getTargets(ctx, strategies)
 }
 
@@ -690,41 +692,53 @@ type preemptionAttemptOpts struct {
 // reverse order in which they were removed, while the incoming Workload still
 // fits.
 // With partial preemption, a partialPlan first makes room by shrinking victims.
-func (p *Preemptor) getTargets(ctx context.Context, strategies iter.Seq[PreemptionStrategy]) []*Target {
+// See GetTargetsWithStrategy for the returned failure.
+func (p *Preemptor) getTargets(ctx context.Context, strategies iter.Seq[PreemptionStrategy]) ([]*Target, *schdcache.FailureInfo) {
+	var tasFailure *schdcache.FailureInfo
 	for strategy := range strategies {
-		if targets := strategy.searchTargets(ctx, newPartialPlan(strategy)); len(targets) > 0 {
-			return targets
+		targets, failure := strategy.searchTargets(ctx, newPartialPlan(strategy))
+		if len(targets) > 0 {
+			return targets, nil
 		}
+		// A strategy that cannot free enough quota must not hide the topology
+		// failure of an earlier strategy.
+		tasFailure = cmp.Or(failure, tasFailure)
 	}
 	log.FromContext(ctx).V(5).Info("Preemption target search found no suitable targets")
-	return nil
+	return nil, tasFailure
 }
 
 // searchTargets restores the snapshot before returning. A nil plan uses the
 // original whole-eviction algorithm.
-func (ps *PreemptionStrategy) searchTargets(ctx context.Context, plan *partialPlan) []*Target {
+func (ps *PreemptionStrategy) searchTargets(ctx context.Context, plan *partialPlan) ([]*Target, *schdcache.FailureInfo) {
 	if planned := plan.shrinkPass(ctx); planned != nil {
-		return planned
+		return planned, nil
 	}
-	var targets []*Target
+	var (
+		targets    []*Target
+		tasFailure *schdcache.FailureInfo
+	)
 	for candidate := range ps.candidates {
 		targets = append(targets, candidate)
-		if !workloadFits(ctx, ps.pCtx, ps.allowBorrowing) {
+		fits, failure := workloadFitsOrTopologyFailure(ctx, ps.pCtx, ps.allowBorrowing)
+		// Only the latest check counts: it has the most candidates removed.
+		tasFailure = failure
+		if !fits {
 			continue
 		}
 		walked := plan.walkOrder(targets)
 		targets = fillBackWorkloads(ctx, ps.pCtx, targets, ps.allowBorrowing)
 		if planned := plan.evictionPass(ctx, walked); planned != nil {
-			return planned
+			return planned, nil
 		}
 		if !ps.accepts(ctx, targets) {
 			break
 		}
 		restoreSnapshot(ps.pCtx.snapshot, targets)
-		return targets
+		return targets, nil
 	}
 	restoreSnapshot(ps.pCtx.snapshot, targets)
-	return nil
+	return nil, tasFailure
 }
 
 // accepts tells whether the targets satisfy the invariants of the strategy, and
@@ -900,7 +914,19 @@ func cqIsBorrowing(cq *schdcache.ClusterQueueSnapshot, frsNeedPreemption sets.Se
 // it belongs to one, and a topology assignment must be found if the workload requires
 // one.
 func workloadFits(ctx context.Context, preemptionCtx *preemptionCtx, allowBorrowing bool) bool {
-	return workloadQuotaFits(preemptionCtx, allowBorrowing) && workloadTopologyFits(ctx, preemptionCtx)
+	fits, _ := workloadFitsOrTopologyFailure(ctx, preemptionCtx, allowBorrowing)
+	return fits
+}
+
+// workloadFitsOrTopologyFailure is workloadFits that also returns why no topology
+// assignment was found. The failure is nil if the workload fits, and if the quota is
+// not available, because the topology is not checked then.
+func workloadFitsOrTopologyFailure(ctx context.Context, preemptionCtx *preemptionCtx, allowBorrowing bool) (bool, *schdcache.FailureInfo) {
+	if !workloadQuotaFits(preemptionCtx, allowBorrowing) {
+		return false, nil
+	}
+	tasFailure := workloadTopologyFailure(ctx, preemptionCtx)
+	return tasFailure == nil, tasFailure
 }
 
 // workloadQuotaFits determines if the quota requested by the workload is available in
@@ -917,10 +943,10 @@ func workloadQuotaFits(preemptionCtx *preemptionCtx, allowBorrowing bool) bool {
 	return true
 }
 
-// workloadTopologyFits determines if a topology assignment can be found for the
-// workload, given the simulated usage of the snapshot. It always succeeds if the
-// workload has no topology requests.
-func workloadTopologyFits(ctx context.Context, preemptionCtx *preemptionCtx) bool {
+// workloadTopologyFailure returns why no topology assignment can be found for the
+// workload, given the simulated usage of the snapshot, or nil if one is found. It
+// always returns nil if the workload has no topology requests.
+func workloadTopologyFailure(ctx context.Context, preemptionCtx *preemptionCtx) *schdcache.FailureInfo {
 	tasResult := preemptionCtx.assignment.FindTopologyAssignments(
 		ctx,
 		preemptionCtx.preemptorCQ,
@@ -929,7 +955,7 @@ func workloadTopologyFits(ctx context.Context, preemptionCtx *preemptionCtx) boo
 		schdcache.WithNodeFeasibilityEvaluator(preemptionCtx.nodeFeasibilityEvaluator),
 		schdcache.WithDRAChecker(preemptionCtx.snapshot.DRAChecker),
 	)
-	return tasResult.Failure() == nil
+	return tasResult.Failure()
 }
 
 // queueUnderNominalInResourcesNeedingPreemption checks whether the

@@ -84,6 +84,10 @@ type Assignment struct {
 	// preemptionReason records why the selected plan needed preemption.
 	// It is used only if there are no eligible preemption targets.
 	preemptionReason string
+	// preemptionTopologyFailure holds the topology failure from a preemption
+	// search in which candidates freed enough quota, so BlockedPreemptionReason
+	// skips the cq.Fits recheck while the candidates stay in the snapshot.
+	preemptionTopologyFailure *schdcache.FailureInfo
 
 	// ZeroCountFlavorFallback records why zero-count PodSets needed a flavor
 	// assignment without the capacity probe, for a warning after quota reservation.
@@ -448,10 +452,31 @@ func (a *Assignment) RecordPreemptionReason(reason string) {
 	a.preemptionReason = mostSevereReason(a.preemptionReason, reason)
 }
 
+// RecordPreemptionSearchTopologyFailure records that the preemption search found
+// no targets because topology placement still failed once candidates freed enough
+// quota. Call it only if quota did not fit before the search; failure must be
+// non-nil.
+func (a *Assignment) RecordPreemptionSearchTopologyFailure(failure *schdcache.FailureInfo) {
+	a.RecordPreemptionReason(kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed)
+	a.preemptionTopologyFailure = failure
+}
+
+// PreemptionTopologyFailure returns the topology failure recorded by
+// RecordPreemptionSearchTopologyFailure, or nil if none was recorded.
+func (a *Assignment) PreemptionTopologyFailure() *schdcache.FailureInfo {
+	return a.preemptionTopologyFailure
+}
+
 // BlockedPreemptionReason reports why a plan waits when it has no eligible targets.
 func (a *Assignment) BlockedPreemptionReason(cq *schdcache.ClusterQueueSnapshot, wl *kueue.Workload) string {
 	if a.preemptionReason == "" {
 		return kueue.WorkloadQuotaReservedReasonWaitingForQuota
+	}
+	// The candidates that free the quota are still in the snapshot, so the quota
+	// cannot be rechecked here. The reason describes the nomination: it does not
+	// see quota that an earlier entry of the same cycle took since then.
+	if a.preemptionTopologyFailure != nil {
+		return a.preemptionReason
 	}
 	// Quota may have been taken by earlier entries. Victims still hold their
 	// quota, and an existing reservation is already in the snapshot.

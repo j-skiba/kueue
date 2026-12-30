@@ -30,6 +30,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/component-base/featuregate"
@@ -49,10 +50,12 @@ import (
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
+	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
@@ -4419,7 +4422,7 @@ func TestPreemption(t *testing.T) {
 				wlInfo := workload.NewInfo(log, tc.incoming)
 				wlInfo.ClusterQueue = tc.targetCQ
 				strategies := preemptor.GetPreemptionStrategyIterator(ctx, *wlInfo, snapshotWorkingCopy, tc.assignment, WithNodeFeasibilityEvaluator(snapshotWorkingCopy.NativeNodeEvaluator))
-				targets := preemptor.GetTargetsWithStrategy(ctx, strategies)
+				targets, _ := preemptor.GetTargetsWithStrategy(ctx, strategies)
 				for _, name := range tc.deletedAfterSnapshot {
 					if err := cl.Delete(ctx, utiltestingapi.MakeWorkload(name, "").Obj()); err != nil {
 						t.Fatalf("Deleting Workload %s: %v", name, err)
@@ -4659,7 +4662,7 @@ func TestPreemptionWhenWorkloadModifiedConcurrently(t *testing.T) {
 				wlInfo := workload.NewInfo(log, tc.incoming)
 				wlInfo.ClusterQueue = kueue.ClusterQueueReference(cq.Name)
 				strategies := preemptor.GetPreemptionStrategyIterator(ctx, *wlInfo, snapshotWorkingCopy, tc.assignment, WithNodeFeasibilityEvaluator(snapshotWorkingCopy.NativeNodeEvaluator))
-				targets := preemptor.GetTargetsWithStrategy(ctx, strategies)
+				targets, _ := preemptor.GetTargetsWithStrategy(ctx, strategies)
 				_, _, err = preemptor.IssuePreemptions(ctx, cqCache, wlInfo, targets, snapshotWorkingCopy.ClusterQueue(wlInfo.ClusterQueue))
 				if err != nil {
 					t.Fatalf("Failed doing preemption")
@@ -5001,7 +5004,7 @@ func TestIssuePreemptionsSkipsDuplicate(t *testing.T) {
 				wlInfo := workload.NewInfo(log, tc.incoming)
 				wlInfo.ClusterQueue = kueue.ClusterQueueReference(cq.Name)
 				strategies := preemptor.GetPreemptionStrategyIterator(ctx, *wlInfo, snapshot, tc.assignment, WithNodeFeasibilityEvaluator(snapshot.NativeNodeEvaluator))
-				targets := preemptor.GetTargetsWithStrategy(ctx, strategies)
+				targets, _ := preemptor.GetTargetsWithStrategy(ctx, strategies)
 
 				if len(targets) == 0 {
 					t.Fatal("Expected preemption targets")
@@ -5371,7 +5374,8 @@ func TestClassicalReclaimAfterQuotaShrink(t *testing.T) {
 			})
 			strategies := classicalPreemptionStrategy(ctx, fixture.preemptor, fixture.pCtx)
 			var got []string
-			for _, target := range fixture.preemptor.GetTargetsWithStrategy(ctx, strategies) {
+			targets, _ := fixture.preemptor.GetTargetsWithStrategy(ctx, strategies)
+			for _, target := range targets {
 				got = append(got, target.WorkloadInfo.Obj.Name)
 			}
 			slices.Sort(got)
@@ -5465,7 +5469,8 @@ func TestPreemptionWithPodsQuota(t *testing.T) {
 			preemptor := New(cl, workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false, clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil, nil)
 			strategies := preemptor.GetPreemptionStrategyIterator(ctx, *wlInfo, snapshot, assignment, WithNodeFeasibilityEvaluator(snapshot.NativeNodeEvaluator))
 			var got []string
-			for _, target := range preemptor.GetTargetsWithStrategy(ctx, strategies) {
+			targets, _ := preemptor.GetTargetsWithStrategy(ctx, strategies)
+			for _, target := range targets {
 				got = append(got, target.WorkloadInfo.Obj.Name)
 			}
 			slices.Sort(got)
@@ -5764,6 +5769,216 @@ func TestPreemptionStrategy_PreemptionFilter(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantPreempted, gotPreempted); diff != "" {
 				t.Errorf("workloads preempted from snapshot mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestGetTargetsWithStrategyTopologyFailure(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	topology := utiltestingapi.MakeDefaultOneLevelTopology("tas-single-level")
+	flavor := utiltestingapi.MakeResourceFlavor("tas-default").
+		NodeLabel("tas-node", "true").
+		TopologyName("tas-single-level").
+		Obj()
+
+	type strategySpec struct {
+		candidates   []*kueue.Workload
+		rejectVerify bool
+	}
+
+	// 12 of the 14 CPUs of the ClusterQueue are used: n1 is full, n2 and n3 have
+	// 4 CPUs each, of which b2 and b3 hold 1.
+	b2 := utiltestingapi.MakeWorkload("b2", "default").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			Request(corev1.ResourceCPU, "1").
+			UnconstrainedTopologyRequest().Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+			utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				Assignment(corev1.ResourceCPU, "tas-default", "1").
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(topology)).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 1).Obj()).Obj()).Obj()).Obj(), now).
+		AdmittedAt(true, now).
+		Obj()
+	b3 := utiltestingapi.MakeWorkload("b3", "default").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			Request(corev1.ResourceCPU, "1").
+			UnconstrainedTopologyRequest().Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+			utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				Assignment(corev1.ResourceCPU, "tas-default", "1").
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(topology)).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n3"}, 1).Obj()).Obj()).Obj()).Obj(), now).
+		AdmittedAt(true, now).
+		Obj()
+	v1 := utiltestingapi.MakeWorkload("v1", "default").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			Request(corev1.ResourceCPU, "3").
+			UnconstrainedTopologyRequest().Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+			utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				Assignment(corev1.ResourceCPU, "tas-default", "3").
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(topology)).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 1).Obj()).Obj()).Obj()).Obj(), now).
+		AdmittedAt(true, now).
+		Obj()
+	v2 := utiltestingapi.MakeWorkload("v2", "default").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			Request(corev1.ResourceCPU, "3").
+			UnconstrainedTopologyRequest().Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+			utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				Assignment(corev1.ResourceCPU, "tas-default", "3").
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(topology)).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n3"}, 1).Obj()).Obj()).Obj()).Obj(), now).
+		AdmittedAt(true, now).
+		Obj()
+	v3 := utiltestingapi.MakeWorkload("v3", "default").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			Request(corev1.ResourceCPU, "4").
+			UnconstrainedTopologyRequest().Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+			utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				Assignment(corev1.ResourceCPU, "tas-default", "4").
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(topology)).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 1).Obj()).Obj()).Obj()).Obj(), now).
+		AdmittedAt(true, now).
+		Obj()
+	workloads := []kueue.Workload{*b2, *b3, *v1, *v2, *v3}
+
+	cases := map[string]struct {
+		strategies  []strategySpec
+		wantTargets []string
+		wantFailure *schdcache.FailureInfo
+	}{
+		"keeps latest topology failure across candidates": {
+			// Removing v1+v2 frees 6 CPU (8 total >= 8) with 0/2 pods fitting;
+			// removing v3 frees n1 so 1/2 pods fit.
+			strategies: []strategySpec{
+				{candidates: []*kueue.Workload{v1, v2, v3}},
+			},
+			wantFailure: &schdcache.FailureInfo{
+				PodSetName: kueue.DefaultPodSetName,
+				Reason:     `topology "tas-single-level" allows to fit only 1 out of 2 pod(s). Total nodes: 3; excluded: resource "cpu": 2`,
+				Flavor:     "tas-default",
+			},
+		},
+		"clears topology failure when verify rejects fitting targets": {
+			// v1+v2 satisfy quota and fail topology (0/2), then v3+b2 make 2/2 fit,
+			// and verify rejects the final target set.
+			strategies: []strategySpec{
+				{candidates: []*kueue.Workload{v1, v2, v3, b2}, rejectVerify: true},
+			},
+		},
+		"preserves topology failure when later strategy fails on quota": {
+			strategies: []strategySpec{
+				{candidates: []*kueue.Workload{v1, v2}},
+				{candidates: []*kueue.Workload{v1}},
+			},
+			wantFailure: &schdcache.FailureInfo{
+				PodSetName: kueue.DefaultPodSetName,
+				Reason:     `topology "tas-single-level" doesn't allow to fit any of 2 pod(s). Total nodes: 3; excluded: resource "cpu": 3`,
+				Flavor:     "tas-default",
+			},
+		},
+		"returns nil topology failure when later strategy succeeds": {
+			strategies: []strategySpec{
+				{candidates: []*kueue.Workload{v1, v2}},
+				{candidates: []*kueue.Workload{v1, v3, b2}},
+			},
+			wantTargets: []string{"b2", "v1", "v3"},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			nodes := make([]corev1.Node, 0, 3)
+			for _, nodeName := range []string{"n1", "n2", "n3"} {
+				nodes = append(nodes, *testingnode.MakeNode(nodeName).
+					Label("tas-node", "true").
+					Label(corev1.LabelHostname, nodeName).
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU:  resource.MustParse("4"),
+						corev1.ResourcePods: resource.MustParse("10"),
+					}).
+					Ready().
+					Obj())
+			}
+			cq := utiltestingapi.MakeClusterQueue("cq").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").Resource(corev1.ResourceCPU, "14").Obj()).
+				Obj()
+			cl := utiltesting.NewClientBuilder().
+				WithLists(&kueue.WorkloadList{Items: workloads}, &corev1.NodeList{Items: nodes}).
+				Build()
+			cqCache := schdcache.New(cl)
+			cqCache.AddOrUpdateResourceFlavor(log, flavor.DeepCopy())
+			cqCache.AddOrUpdateTopology(log, topology.DeepCopy())
+			for i := range nodes {
+				cqCache.TASCache().SyncNode(&nodes[i])
+			}
+			if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("Couldn't add ClusterQueue to cache: %v", err)
+			}
+			snapshot, err := cqCache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("Couldn't build snapshot: %v", err)
+			}
+			pristine, err := cqCache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("Couldn't build pristine snapshot: %v", err)
+			}
+			pristineTAS := tasFreeCapacityPerDomain(t, pristine)
+
+			incoming := utiltestingapi.MakeWorkload("in", "default").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).
+					Request(corev1.ResourceCPU, "4").
+					UnconstrainedTopologyRequest().Obj()).
+				Obj()
+			wlInfo := workload.NewInfo(log, incoming)
+			wlInfo.ClusterQueue = "cq"
+			assignment := flavorassigner.Assignment{
+				PodSets: []flavorassigner.PodSetAssignment{{
+					Name: kueue.DefaultPodSetName,
+					Flavors: flavorassigner.ResourceAssignment{
+						corev1.ResourceCPU: {Name: "tas-default", Mode: flavorassigner.Preempt},
+					},
+					Count: 2,
+				}},
+			}
+			preemptor := New(cl, workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false, clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil, nil)
+			pCtx := preemptor.buildContext(ctx, *wlInfo, assignment, snapshot, WithNodeFeasibilityEvaluator(snapshot.NativeNodeEvaluator))
+
+			strategies := func(yieldStrategy func(PreemptionStrategy) bool) {
+				for _, spec := range tc.strategies {
+					var opts []strategyOption
+					if spec.rejectVerify {
+						opts = append(opts, withVerify(func([]*Target) (bool, string) { return false, "rejected" }))
+					}
+					cands := scriptedCandidates(pCtx, spec.candidates, nil, nil, new(int))
+					if !yieldStrategy(newPreemptionStrategy(cands, true, pCtx, opts...)) {
+						return
+					}
+				}
+			}
+
+			gotTargets, gotFailure := preemptor.GetTargetsWithStrategy(ctx, strategies)
+			gotNames := make([]string, 0, len(gotTargets))
+			for _, target := range gotTargets {
+				gotNames = append(gotNames, target.WorkloadInfo.Obj.Name)
+			}
+			slices.Sort(gotNames)
+			if diff := cmp.Diff(tc.wantTargets, gotNames, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected targets (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantFailure, gotFailure); diff != "" {
+				t.Errorf("Unexpected topology failure (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(pristine, snapshot, configurableSnapCmpOpts); diff != "" {
+				t.Errorf("Snapshot changed (-before,+after):\n%s", diff)
+			}
+			if diff := cmp.Diff(pristineTAS, tasFreeCapacityPerDomain(t, snapshot)); diff != "" {
+				t.Errorf("TAS snapshot changed (-before,+after):\n%s", diff)
 			}
 		})
 	}

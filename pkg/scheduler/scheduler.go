@@ -337,6 +337,7 @@ func (e *entry) recordAssignment(r assignmentResult) {
 	e.preemptionTargets = r.targets
 	e.retryAt = cmputil.EarliestTime(e.retryAt, r.retryAt)
 	e.inadmissibleMsg = appendBlockingLimitMessage(e.assignment.Message(), r.blockingLimit)
+	e.inadmissibleMsg = appendTopologyFailureMessage(e.inadmissibleMsg, e.assignment.PreemptionTopologyFailure())
 	e.inadmissibleMsg = appendCandidateSearchMessage(e.inadmissibleMsg, r.candidateSearchFailed)
 	e.FlavorScanState = &e.assignment.FlavorScanState
 }
@@ -361,6 +362,17 @@ func appendBlockingLimitMessage(msg string, blockingLimit *policy.BlockingPreemp
 		return msg + "; " + blockingLimit.Message()
 	}
 	return blockingLimit.Message()
+}
+
+func appendTopologyFailureMessage(msg string, failure *schdcache.FailureInfo) string {
+	if failure == nil {
+		return msg
+	}
+	diagnostic := fmt.Sprintf("preemption would free enough quota, but topology placement failed for pod set %s: %s", failure.PodSetName, failure.Reason)
+	if msg != "" {
+		return msg + "; " + diagnostic
+	}
+	return diagnostic
 }
 
 // markPreemptionOutcome records the outcome of IssuePreemptions and
@@ -669,6 +681,11 @@ func (s *Scheduler) blockPreempt(log logr.Logger, e *entry, snapshot *schdcache.
 	if len(e.preemptionTargets) == 0 {
 		e.requeueReason = qcache.RequeueReasonPreemptionNoCandidates
 		e.quotaReservedReason = e.assignment.BlockedPreemptionReason(cq, e.Obj)
+		if e.assignment.PreemptionTopologyFailure() != nil {
+			log.V(3).Info("Workload requires preemption, but topology placement failed", "preemption", cq.Preemption, "reason", e.inadmissibleMsg)
+		} else {
+			log.V(3).Info("Workload requires preemption, but there are no candidate workloads allowed for preemption", "preemption", cq.Preemption)
+		}
 		s.reserveCapacityForUnreclaimablePreempt(log, e, snapshot, cq)
 		return true
 	}
@@ -840,7 +857,6 @@ func (s *Scheduler) handleFailedTASReplacement(ctx context.Context, log logr.Log
 // to complete, we reserve up to the borrowing limit so that lower-priority
 // workloads in another Cohort cannot admit before us.
 func (s *Scheduler) reserveCapacityForUnreclaimablePreempt(log logr.Logger, e *entry, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot) {
-	log.V(3).Info("Workload requires preemption, but there are no candidate workloads allowed for preemption", "preemption", cq.Preemption)
 	if !preemption.CanAlwaysReclaim(cq) || (features.Enabled(features.PrioritizePreemptorWorkloads) && e.IsPreemptor) {
 		snapshot.AddUsage(cq, resourcesToReserve(log, e, cq))
 	}

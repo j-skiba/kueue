@@ -2791,6 +2791,16 @@ func TestScheduleMixedClusterQueuePreemptionAndContention(t *testing.T) {
 	)
 	nativeBoundToHeldNode := contNativeLow.Clone()
 	nativeBoundToHeldNode.Obj().Spec.PodSets[0].Template.Spec.NodeSelector[corev1.LabelHostname] = "x-shared"
+	nativeMidBoundToHeldNode := makeWL("wl-native", "lq-native", 5, "shared", "4")
+	nativeMidBoundToHeldNode.Obj().Spec.PodSets[0].Template.Spec.NodeSelector[corev1.LabelHostname] = "x-shared"
+	sharedHolder3 := admittedExistingWL(
+		makeWL("holder", "lq-native", 100, "shared", "3"),
+		makeAdmission("cq-native", "tas-shared", "x-shared", "3"),
+	)
+	sharedVictim1 := admittedExistingWL(
+		makeWL("victim", "lq-native", 1, "shared", "1"),
+		makeAdmission("cq-native", "tas-shared", "x-shared", "1"),
+	)
 	wasBoundToFreeNode := contWASHigh.Clone()
 	wasBoundToFreeNode.Obj().Spec.PodSets[0].Template.Spec.NodeSelector[corev1.LabelHostname] = "x-shared-free"
 	victimOnOtherSharedNode := admittedExistingWL(
@@ -2960,6 +2970,47 @@ func TestScheduleMixedClusterQueuePreemptionAndContention(t *testing.T) {
 				*sharedHolder.Clone().Obj(),
 				waitingWL(
 					nativeBoundToHeldNode,
+					kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+					`couldn't assign flavors to pod set main: topology "tas-single-level" doesn't allow to fit any of 1 pod(s); all pods must fit in a single "kubernetes.io/hostname" topology domain. Total nodes: 2; excluded: nodeSelector: 1, resource "cpu": 1`,
+					"4",
+				),
+				newlyAdmittedWL(wasBoundToFreeNode, "cq-was", makeAdmission("cq-was", "tas-shared", "x-shared-free", "4")),
+			},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-native": {"default/wl-native"},
+			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "wl-was", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "wl-was", "Admitted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "wl-native", kueue.WorkloadQuotaReservedReasonWaitingForQuota, corev1.EventTypeWarning).Obj(),
+			},
+		},
+		"native preemptor keeps WaitingForQuota after mid-cycle reservation even when a candidate fails TAS": {
+			// Quota fits at nomination (4 CPU free), but wl-native is bound to x-shared,
+			// where preempting victim (1 CPU) leaves holder (3 CPU), so the topology fails
+			// with and without the preemption. wl-was then takes the 4 free CPUs mid-cycle.
+			// The topology failure of the preemption search must not hide that: wl-native
+			// reports WaitingForQuota, as in the case above.
+			featureGates:    deepGates,
+			nodes:           append([]corev1.Node{makeNode("x-shared-free", "shared", "4")}, nodes...),
+			topologies:      []kueue.Topology{topology},
+			resourceFlavors: resourceFlavors,
+			clusterQueues:   makeCQsWithQuota("4", "4", "4", "4"),
+			workloads: []kueue.Workload{
+				*sharedHolder3.Clone().Obj(),
+				*sharedVictim1.Clone().Obj(),
+				*nativeMidBoundToHeldNode.Clone().Obj(),
+				*wasBoundToFreeNode.Clone().Obj(),
+			},
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/wl-was": makeAdmission("cq-was", "tas-shared", "x-shared-free", "4"),
+			},
+			wantWorkloads: []kueue.Workload{
+				*sharedHolder3.Clone().Obj(),
+				*sharedVictim1.Clone().Obj(),
+				waitingWL(
+					nativeMidBoundToHeldNode,
 					kueue.WorkloadQuotaReservedReasonWaitingForQuota,
 					`couldn't assign flavors to pod set main: topology "tas-single-level" doesn't allow to fit any of 1 pod(s); all pods must fit in a single "kubernetes.io/hostname" topology domain. Total nodes: 2; excluded: nodeSelector: 1, resource "cpu": 1`,
 					"4",

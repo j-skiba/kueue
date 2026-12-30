@@ -2216,7 +2216,7 @@ func TestFairPreemptions(t *testing.T) {
 			// depends on their order shows up within the runs.
 			for run := range max(tc.runs, 1) {
 				strategies := preemptor.GetPreemptionStrategyIterator(ctx, *wlInfo, snapshotWorkingCopy, assignment, WithNodeFeasibilityEvaluator(snapshotWorkingCopy.NativeNodeEvaluator))
-				targets := preemptor.GetTargetsWithStrategy(ctx, strategies)
+				targets, _ := preemptor.GetTargetsWithStrategy(ctx, strategies)
 				gotTargets := sets.New(utilslices.Map(targets, func(t **Target) string {
 					return targetKeyReason(workload.Key((*t).WorkloadInfo.Obj), (*t).Reason)
 				})...)
@@ -2346,7 +2346,7 @@ func TestFairPreemptionSkipsUnsatisfiableTournament(t *testing.T) {
 					},
 				},
 			), WithNodeFeasibilityEvaluator(snapshot.NativeNodeEvaluator))
-			targets := preemptor.GetTargetsWithStrategy(ctx, strategies)
+			targets, _ := preemptor.GetTargetsWithStrategy(ctx, strategies)
 
 			// The preemptor's share is at or above the target's either way, so
 			// no candidate wins and nothing is preempted.

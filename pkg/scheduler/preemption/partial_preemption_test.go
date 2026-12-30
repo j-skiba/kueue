@@ -166,7 +166,7 @@ func newPlanFixture(t *testing.T, fairSharing *config.FairSharing, cqs []*kueue.
 // found them.
 func (f planFixture) search(t *testing.T, strategies iter.Seq[PreemptionStrategy]) []*Target {
 	t.Helper()
-	targets := f.preemptor.getTargets(f.ctx, strategies)
+	targets, _ := f.preemptor.getTargets(f.ctx, strategies)
 	if diff := cmp.Diff(f.pristine, f.pCtx.snapshot, snapCmpOpts); diff != "" {
 		t.Errorf("The search changed the snapshot (-before,+after):\n%s", diff)
 	}
